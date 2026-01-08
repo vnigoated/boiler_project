@@ -29,8 +29,15 @@ interface ChartData {
   value: number;
 }
 
+interface ForecastData {
+  hour: number;
+  timestamp: string;
+  predicted_efficiency: number;
+  ranked_effects: Record<string, number>;
+}
+
 interface LiveChartProps {
-  apiUrl?: string;
+  streamUrl?: string;
 }
 
 interface NotificationProps {
@@ -67,61 +74,73 @@ const Notification: React.FC<NotificationProps> = ({ message, onClose }) => {
 };
 
 export default function LiveChart({
-  apiUrl = "http://localhost:5000/api/chart-data",
+  streamUrl = "http://localhost:5000/api/efficiency/stream",
 }: LiveChartProps) {
   const [allData, setAllData] = useState<ChartData[]>([]);
-  const [index, setIndex] = useState(0);
+  const [forecastData, setForecastData] = useState<ForecastData[]>([]);
   const [showNotification, setShowNotification] = useState(false);
+  const [isConnected, setIsConnected] = useState(false);
 
-  // fetch full dataset once
-  const fetchChartData = async () => {
-    try {
-      const response = await fetch(apiUrl);
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const raw = await response.json();
+  // Connect to SSE stream for live predictions
+  useEffect(() => {
+    let isMounted = true;
+    let retryTimeout: any = null;
 
-      // Support both Flask array response and Node shape { success, data }
-      const rows: any[] = Array.isArray(raw) ? raw : (raw?.data ?? []);
+    const connect = () => {
+      const es = new EventSource(streamUrl);
 
-      const transformed: ChartData[] = rows.map((d: any) => ({
-        // Prefer Flask keys; fall back to Node keys
-        time: d.timestamp ?? d.time ?? '',
-        value: d.efficiency_percent ?? d.avg_current_a ?? 0,
-      })).filter((r: ChartData) => r.time !== '');
+      es.onopen = () => {
+        if (isMounted) setIsConnected(true);
+      };
 
-      setAllData(transformed);
-
-      // Check if latest efficiency is below 40%
-      if (transformed.length > 0) {
-        const latestEfficiency = transformed[transformed.length - 1].value;
-        if (latestEfficiency < 40) {
-          setShowNotification(true);
+      es.onmessage = (ev: MessageEvent) => {
+        try {
+          const payload = JSON.parse(ev.data);
+          const timeStr = payload.timestamp ?? '';
+          const valueNum = Number(payload.predicted_efficiency ?? payload.observed_efficiency ?? 0);
+          if (!timeStr) return;
+          if (!isMounted) return;
+          
+          // Update live data
+          setAllData((prev) => {
+            const next = [...prev, { time: timeStr, value: valueNum }];
+            // keep last 100 points
+            return next.slice(-100);
+          });
+          
+          // Update forecast data if available
+          if (payload.forecast_24h) {
+            setForecastData(payload.forecast_24h);
+          }
+          
+          if (valueNum < 40) setShowNotification(true);
+        } catch (e) {
+          console.error('Failed to parse SSE message', e);
         }
-      }
-    } catch (err) {
-      console.error("❌ Failed to fetch chart data:", err);
-    }
-  };
+      };
 
-  useEffect(() => {
-    fetchChartData();
-  }, [apiUrl]);
+      es.onerror = () => {
+        es.close();
+        if (!isMounted) return;
+        setIsConnected(false);
+        // Retry with backoff
+        retryTimeout = setTimeout(connect, 2000);
+      };
 
-  // every 2 sec, slide forward by 1
-  useEffect(() => {
-    if (allData.length < 5) return;
-    const interval = setInterval(() => {
-      setIndex((prev) => (prev + 1) % allData.length);
-    }, 2000);
-    return () => clearInterval(interval);
-  }, [allData]);
+      return es;
+    };
+
+    const es = connect();
+    return () => {
+      isMounted = false;
+      if (retryTimeout) clearTimeout(retryTimeout);
+      es && es.close();
+    };
+  }, [streamUrl]);
 
   
   // Check efficiency every time the visible slice changes
-  const currentSlice = [
-    ...allData.slice(index, index + 20),
-    ...(index + 20 > allData.length ? allData.slice(0, (index + 20) % allData.length) : []),
-  ];
+  const currentSlice = allData.slice(-20);
 
   // Check efficiency whenever the visible slice changes
   useEffect(() => {
@@ -153,20 +172,47 @@ export default function LiveChart({
     }
   }, [currentSlice, previousEfficiency]);
 
+  // Combine live data with forecast data for display
+  const combinedLabels = [
+    ...allData.slice(-10).map(item => item.time),
+    ...forecastData.slice(0, 14).map(f => `${f.hour}h`)
+  ];
+
   const data = {
-    labels: currentSlice.map((item) => item.time),
+    labels: combinedLabels,
     datasets: [
       {
-        label: "Chiller Efficiency (%)",
-        data: currentSlice.map((item) => item.value),
+        label: "Live Efficiency (%)",
+        data: [
+          ...allData.slice(-10).map((item) => item.value),
+          ...new Array(Math.max(0, 14 - forecastData.length)).fill(null)
+        ],
         borderColor: "rgb(59, 130, 246)",
         backgroundColor: "rgba(59, 130, 246, 0.1)",
         borderWidth: 2,
-        fill: true,
+        fill: false,
         tension: 0.4,
         pointRadius: 4,
         pointHoverRadius: 6,
         pointBackgroundColor: "rgb(59, 130, 246)",
+        pointBorderColor: "#ffffff",
+        pointBorderWidth: 2,
+      },
+      {
+        label: "24h Forecast (%)",
+        data: [
+          ...new Array(Math.max(0, 10 - allData.length)).fill(null), // Pad with nulls
+          ...forecastData.slice(0, 14).map(f => f.predicted_efficiency)
+        ],
+        borderColor: "rgb(34, 197, 94)",
+        backgroundColor: "rgba(34, 197, 94, 0.1)",
+        borderWidth: 2,
+        borderDash: [5, 5],
+        fill: false,
+        tension: 0.4,
+        pointRadius: 3,
+        pointHoverRadius: 5,
+        pointBackgroundColor: "rgb(34, 197, 94)",
         pointBorderColor: "#ffffff",
         pointBorderWidth: 2,
       },
@@ -232,22 +278,22 @@ export default function LiveChart({
     <>
       {showNotification && (
         <Notification
-          message="Warning: Chiller efficiency has dropped below 40%!"
+          message="Warning: boiler efficiency has dropped below 40%!"
           onClose={() => setShowNotification(false)}
         />
       )}
       <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-4 w-full max-w-3xl">
         <div className="flex items-center gap-2 mb-4">
           <TrendingUp className="w-5 h-5 text-blue-500" />
-          <h3 className="text-gray-700 font-medium">Chiller Efficiency next 24 hours</h3>
+          <h3 className="text-gray-700 font-medium">Boiler Efficiency: Live + 24h Forecast</h3>
           <div className="flex-1" />
           <div className="flex items-center gap-1">
-            <div className="w-2 h-2 rounded-full bg-green-500" />
-            <span className="text-sm text-gray-500">Live</span>
+            <div className={`w-2 h-2 rounded-full ${isConnected ? 'bg-green-500' : 'bg-red-500'}`} />
+            <span className="text-sm text-gray-500">{isConnected ? 'Live' : 'Disconnected'}</span>
           </div>
         </div>
         <div className="text-sm text-gray-500 -mt-2 mb-4">
-          Sliding 5 timestamps (updates every 2s)
+          Blue: Live predictions (1s updates) | Green: 24h forecast (10s updates)
         </div>
         <div className="h-[300px]">
           <Line data={data} options={options} />
@@ -256,3 +302,4 @@ export default function LiveChart({
     </>
   );
 }
+

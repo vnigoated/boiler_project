@@ -1,63 +1,139 @@
 import React, { useState, useEffect } from "react";
 
 interface RankedEffectsTableProps {
-  apiUrl?: string;
+  streamUrl?: string;
 }
 
-interface ChartRow {
+interface EffectData {
   timestamp: string;
-  efficiency_percent: number;
+  observed_efficiency: number;
+  predicted_efficiency: number;
+  ranked_effects: Record<string, number>;
+}
+
+interface ForecastData {
+  hour: number;
+  timestamp: string;
+  predicted_efficiency: number;
   ranked_effects: Record<string, number>;
 }
 
 export default function RankedEffectsTable({
-  apiUrl = "http://localhost:5000/api/chart-data",
+  streamUrl = "http://localhost:5000/api/efficiency/stream",
 }: RankedEffectsTableProps) {
-  const [data, setData] = useState<ChartRow[]>([]);
-  const [index, setIndex] = useState(0);
+  const [currentData, setCurrentData] = useState<EffectData | null>(null);
+  const [forecastData, setForecastData] = useState<ForecastData[]>([]);
+  const [isConnected, setIsConnected] = useState(false);
+  const [showForecast, setShowForecast] = useState(false);
 
-  const fetchData = async () => {
-    try {
-      const response = await fetch(apiUrl);
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const raw = await response.json();
-      setData(raw);
-    } catch (err) {
-      console.error("❌ Failed to fetch ranked effects:", err);
-    }
-  };
-
+  // Connect to SSE stream for live ranked effects
   useEffect(() => {
-    fetchData(); 
-  }, [apiUrl]);
+    let isMounted = true;
+    let retryTimeout: any = null;
 
-  
-  useEffect(() => {
-    if (data.length < 1) return;
-    const interval = setInterval(() => {
-      setIndex((prev) => (prev + 1 < data.length ? prev + 1 : 0));
-    }, 2000);
-    return () => clearInterval(interval);
-  }, [data]);
+    const connect = () => {
+      const es = new EventSource(streamUrl);
 
-  if (data.length === 0) {
-    return <div className="p-4 text-gray-500">Loading...</div>;
+      es.onopen = () => {
+        if (isMounted) setIsConnected(true);
+      };
+
+      es.onmessage = (ev: MessageEvent) => {
+        try {
+          const payload = JSON.parse(ev.data);
+          if (!isMounted) return;
+          
+          setCurrentData({
+            timestamp: payload.timestamp,
+            observed_efficiency: payload.observed_efficiency,
+            predicted_efficiency: payload.predicted_efficiency,
+            ranked_effects: payload.ranked_effects || {},
+          });
+          
+          // Update forecast data if available
+          if (payload.forecast_24h) {
+            setForecastData(payload.forecast_24h);
+          }
+        } catch (e) {
+          console.error('Failed to parse SSE message for ranked effects', e);
+        }
+      };
+
+      es.onerror = () => {
+        es.close();
+        if (!isMounted) return;
+        setIsConnected(false);
+        // Retry with backoff
+        retryTimeout = setTimeout(connect, 2000);
+      };
+
+      return es;
+    };
+
+    const es = connect();
+    return () => {
+      isMounted = false;
+      if (retryTimeout) clearTimeout(retryTimeout);
+      es && es.close();
+    };
+  }, [streamUrl]);
+
+  if (!currentData) {
+    return (
+      <div className="bg-white rounded-xl shadow-lg p-6 border border-gray-100">
+        <div className="flex items-center gap-2 mb-4">
+          <div className={`w-2 h-2 rounded-full ${isConnected ? 'bg-green-500' : 'bg-red-500'}`} />
+          <span className="text-sm text-gray-500">
+            {isConnected ? 'Connected to live stream' : 'Connecting...'}
+          </span>
+        </div>
+        <div className="p-4 text-gray-500">Loading ranked effects...</div>
+      </div>
+    );
   }
 
-  const currentRow = data[index];
-  const effects = Object.entries(currentRow.ranked_effects).sort(
+  // Choose data to display based on toggle
+  const displayData = showForecast && forecastData.length > 0 
+    ? forecastData[0] // Show first hour of forecast
+    : currentData;
+  
+  const effects = Object.entries(displayData.ranked_effects).sort(
     (a, b) => b[1] - a[1] 
   );
 
   return (
     <div className="bg-white rounded-xl shadow-lg p-6 border border-gray-100">
-      <h2 className="text-xl font-semibold text-gray-800 mb-2">
-        Ranked Effects next 24 hrs
-      </h2>
+      <div className="flex items-center gap-2 mb-4">
+        <h2 className="text-xl font-semibold text-gray-800">
+          Ranked Effects (Live + 24h Forecast)
+        </h2>
+        <div className={`w-2 h-2 rounded-full ${isConnected ? 'bg-green-500' : 'bg-red-500'}`} />
+        <span className="text-sm text-gray-500">
+          {isConnected ? 'Live' : 'Disconnected'}
+        </span>
+        <div className="flex-1" />
+        <button
+          onClick={() => setShowForecast(!showForecast)}
+          className="px-3 py-1 text-sm bg-blue-500 text-white rounded hover:bg-blue-600"
+        >
+          {showForecast ? 'Show Live' : 'Show Forecast'}
+        </button>
+      </div>
+      
       <p className="text-sm text-gray-600 mb-4">
-        Timestamp: <span className="font-medium">{currentRow.timestamp}</span>{" "}
-        | Efficiency:{" "}
-        <span className="font-medium">{currentRow.efficiency_percent.toFixed(2)}%</span>
+        {showForecast ? (
+          <>
+            Forecast Hour: <span className="font-medium">{displayData.hour}h</span>{" "}
+            | Predicted Efficiency:{" "}
+            <span className="font-medium">{displayData.predicted_efficiency.toFixed(2)}%</span>
+          </>
+        ) : (
+          <>
+            Timestamp: <span className="font-medium">{displayData.timestamp}</span>{" "}
+            | Predicted Efficiency:{" "}
+            <span className="font-medium">{displayData.predicted_efficiency.toFixed(2)}%</span>
+          </>
+        )}
       </p>
 
       <div className="overflow-x-auto">

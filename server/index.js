@@ -7,9 +7,11 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import Twilio from 'twilio';
 import fetch from 'node-fetch';
+import fs from 'fs';
+import { parse as parseCsv } from 'csv-parse/sync';
 
 const app = express();
-const PORT = 3001;
+const PORT = process.env.PORT || 3001;
 
 // Configure CORS with specific options
 const corsOptions = {
@@ -109,8 +111,61 @@ apiRouter.get('/list-models', async (req, res) => {
 
 app.use('/api', apiRouter);
 
+// Serve built frontend if present (single-container deployment)
+try {
+  const distPath = path.join(__dirname, '..', 'dist');
+  if (fs.existsSync(distPath)) {
+    console.log('Serving static frontend from', distPath);
+    app.use(express.static(distPath));
+
+    // Fallback to index.html for client-side routing (avoid intercepting /api)
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api')) return next();
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+} catch (e) {
+  console.warn('Error while configuring static frontend serving:', e.message || e);
+}
+
 // Database connection variable
 let dbPool = null;
+
+// CSV cache (fallback data source when DB is not connected)
+let csvCache = {
+  loaded: false,
+  rowsRaw: [], // original rows as parsed
+  rowsNormalized: [] // normalized fields for API
+};
+
+function normalizeCsvRow(row) {
+  const time = row['Time'] || null;
+  // Header appears as 'Avg   Current  ( A )' with multiple spaces; access by exact key
+  const avgCurrentRaw = row['Avg   Current  ( A )'];
+  const avg_current_a = avgCurrentRaw !== undefined && avgCurrentRaw !== '' ? Number(avgCurrentRaw) : null;
+
+  return { time, avg_current_a };
+}
+
+function loadCsvIfNeeded() {
+  if (csvCache.loaded) return;
+  try {
+    const csvPath = path.join(__dirname, 'Chiller-2-cleaned.csv');
+    const content = fs.readFileSync(csvPath, 'utf8');
+    const rows = parseCsv(content, {
+      columns: true,
+      skip_empty_lines: true,
+      trim: true
+    });
+    csvCache.rowsRaw = rows;
+    csvCache.rowsNormalized = rows.map(normalizeCsvRow).filter(r => r.time);
+    csvCache.loaded = true;
+    console.log(`Loaded CSV fallback: ${csvCache.rowsNormalized.length} rows`);
+  } catch (e) {
+    console.warn('Failed to load CSV fallback data:', e.message || e);
+    csvCache = { loaded: false, rowsRaw: [], rowsNormalized: [] };
+  }
+}
 
 // OpenWeather API configuration
 const OPENWEATHER_API_KEY = '703e47ca759b463f1f2b4aa4bfb4a6ca'; // <-- Put your key here
@@ -126,12 +181,18 @@ apiRouter.post('/connect', async (req, res) => {
       await dbPool.end();
     }
 
-    // Create new connection pool
+    // Determine which password to use. If the frontend sent an empty
+    // password (we intentionally don't include secrets in the UI),
+    // fall back to an environment variable stored on the server.
+    const envDbPassword = stripQuotes(process.env.DB_PASSWORD || process.env.PG_PASSWORD || '');
+    const passwordToUse = (password && String(password).length > 0) ? password : envDbPassword;
+
+    // Create new connection pool using server-side secret when available
     dbPool = new pg.Pool({
       user: username,
       host: host,
       database: database,
-      password: password,
+      password: passwordToUse,
       port: port,
       ssl: false,
       max: 10,
@@ -154,8 +215,27 @@ apiRouter.post('/connect', async (req, res) => {
 // Get data with pagination
 apiRouter.get('/data/:page', async (req, res) => {
   try {
+    // Fallback to CSV if DB is not connected
     if (!dbPool) {
-      return res.status(400).json({ success: false, message: 'Database not connected' });
+      loadCsvIfNeeded();
+      if (!csvCache.loaded) {
+        return res.status(500).json({ success: false, message: 'No data source available' });
+      }
+
+      const page = parseInt(req.params.page) || 0;
+      const limit = 20;
+      const offset = page * limit;
+
+      const totalRecords = csvCache.rowsRaw.length;
+      const slice = csvCache.rowsRaw.slice(offset, offset + limit);
+
+      return res.json({
+        success: true,
+        data: slice,
+        currentPage: page,
+        totalRecords,
+        hasMore: (offset + limit) < totalRecords,
+      });
     }
 
     const page = parseInt(req.params.page) || 0;
@@ -188,8 +268,17 @@ apiRouter.get('/data/:page', async (req, res) => {
 // Get chart data (Time and Avg_Current)
 apiRouter.get('/chart-data', async (req, res) => {
   try {
+    // Fallback to CSV if DB is not connected
     if (!dbPool) {
-      return res.status(400).json({ success: false, message: 'Database not connected' });
+      loadCsvIfNeeded();
+      if (!csvCache.loaded) {
+        return res.status(500).json({ success: false, message: 'No data source available' });
+      }
+
+      const data = csvCache.rowsNormalized
+        .slice(0, 100)
+        .map(r => ({ time: r.time, avg_current_a: r.avg_current_a }));
+      return res.json({ success: true, data });
     }
 
     const result = await dbPool.query(
