@@ -182,11 +182,13 @@ def setup_ml_routes(app):
 
     def fit_or_update_model():
         nonlocal model_warm
-        if len(efficiency_history) < 20:
+        # Snapshot the deque into a fixed numpy array to avoid race conditions
+        y = np.array(list(efficiency_history), dtype=float)
+        if y.size < 20:
             return
         # Prepare features: time index and previous value (lag-1)
-        t = np.arange(len(efficiency_history))[:, None]
-        y = np.array(efficiency_history, dtype=float)
+        n = y.shape[0]
+        t = np.arange(n)[:, None]
         # lag-1 feature (prepend first value)
         lag1 = np.concatenate([[y[0]], y[:-1]])[:, None]
         X = np.concatenate([t, lag1], axis=1)
