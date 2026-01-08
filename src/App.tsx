@@ -191,12 +191,12 @@ export default function App() {
             </div>
             <div className="xl:col-span-2">
               {/* ✅ LiveChart from Flask */}
-              <LiveChart apiUrl={`${FLASK_API_BASE}/chart-data`} />
+              <LiveChart streamUrl={`${FLASK_API_BASE}/efficiency/stream`} />
             </div>
           </div>
 
           {/* ✅ Ranked Effects Table (live 2s refresh) */}
-          <RankedEffectsTable apiUrl={`${FLASK_API_BASE}/chart-data`} />
+          <RankedEffectsTable streamUrl={`${FLASK_API_BASE}/efficiency/stream`} />
 
           {/* Predictive Maintenance */}
           <div className="mb-8">
